@@ -3819,7 +3819,16 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
     const sessionCwd = readNonEmptyString(previousSessionParams?.cwd);
     const sessionCwdLooksUnsafe = isUnsafeSessionWorkspaceCwd(sessionCwd);
-    if (sessionCwd && !sessionCwdLooksUnsafe) {
+
+    // Detect CWD drift: agent's adapterConfig.cwd changed since session was saved.
+    // When the configured cwd differs from the stored session cwd, the session
+    // workspace is stale and must not be reused — it would point at a previous
+    // agent worktree or workspace that no longer applies.
+    const resolveAgentConfig = parseObject(agent.adapterConfig);
+    const agentConfiguredCwd = readNonEmptyString(resolveAgentConfig?.cwd);
+    const sessionCwdStale = !!agentConfiguredCwd && !!sessionCwd && sessionCwd !== agentConfiguredCwd;
+
+    if (sessionCwd && !sessionCwdLooksUnsafe && !sessionCwdStale) {
       const sessionCwdExists = await fs
         .stat(sessionCwd)
         .then((stats) => stats.isDirectory())
@@ -3841,7 +3850,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const cwd = resolveDefaultAgentWorkspaceDir(agent.id);
     await fs.mkdir(cwd, { recursive: true });
     const warnings: string[] = [];
-    if (sessionCwd && sessionCwdLooksUnsafe) {
+    if (sessionCwdStale) {
+      warnings.push(
+        `Saved session workspace "${sessionCwd}" does not match agent's configured workspace "${agentConfiguredCwd}". Using agent's configured workspace for this run.`,
+      );
+    } else if (sessionCwd && sessionCwdLooksUnsafe) {
       warnings.push(
         `Saved session workspace "${sessionCwd}" points at a system temp root and was rejected as untrusted. Using fallback workspace "${cwd}" for this run.`,
       );
@@ -6867,7 +6880,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     run: Pick<
       typeof heartbeatRuns.$inferSelect,
       "id" | "companyId" | "status" | "lastOutputAt" | "lastOutputSeq" | "lastOutputStream" | "processStartedAt" | "startedAt" | "createdAt"
-    >,
+    > & {
+      logStore?: string | null;
+      logRef?: string | null;
+      logBytes?: number | null;
+    },
     now = new Date(),
   ) {
     return recovery.buildRunOutputSilence(run, now);

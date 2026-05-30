@@ -748,15 +748,31 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     run: Pick<
       typeof heartbeatRuns.$inferSelect,
       "id" | "companyId" | "status" | "lastOutputAt" | "lastOutputSeq" | "lastOutputStream" | "processStartedAt" | "startedAt" | "createdAt"
-    >,
+    > & {
+      logStore?: string | null;
+      logRef?: string | null;
+      logBytes?: number | null;
+    },
     now = new Date(),
   ): Promise<RunOutputSilenceSummary> {
-    const [quietUntilDecision, evaluation] = await Promise.all([
+    const [quietUntilDecision, evaluation, logStoreLatestTs] = await Promise.all([
       latestActiveOutputQuietUntilDecision(run.companyId, run.id, now),
       findOpenStaleRunEvaluation(run.companyId, run.id),
+      readLatestRunLogTimestamp(run),
     ]);
-    const silenceStartedAt = silenceStartedAtForRun(run);
-    const silenceAgeMs = run.status === "running" ? silenceAgeMsForRun(run, now) : null;
+
+    // Use the most recent signal: the db lastOutputAt or the log store's latest event timestamp.
+    // The log store timestamp is more granular (every append is timestamped), while lastOutputAt
+    // is updated only on heartbeat flush intervals. If the log shows recent activity that hasn't
+    // been flushed yet, the run is not truly stale.
+    let silenceStartedAt = silenceStartedAtForRun(run);
+    if (logStoreLatestTs && (!silenceStartedAt || logStoreLatestTs > silenceStartedAt)) {
+      silenceStartedAt = logStoreLatestTs;
+    }
+
+    const silenceAgeMs = run.status === "running" && silenceStartedAt
+      ? Math.max(0, now.getTime() - silenceStartedAt.getTime())
+      : null;
     const level = run.status !== "running"
       ? "not_applicable"
       : quietUntilDecision
@@ -791,6 +807,45 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
   function truncateEvidenceText(value: string, maxChars = 4000) {
     if (value.length <= maxChars) return value;
     return `${value.slice(value.length - maxChars)}\n[truncated earlier evidence]`;
+  }
+
+  async function readLatestRunLogTimestamp(
+    run: {
+      logStore?: string | null;
+      logRef?: string | null;
+      logBytes?: number | null;
+      id: string;
+    },
+  ): Promise<Date | null> {
+    if (!run.logStore || !run.logRef || !run.logBytes) return null;
+    try {
+      // Read the last ~2KB of the run log — enough to capture the latest events
+      const tailBytes = Math.min(2048, run.logBytes);
+      const result = await runLogStore.read(
+        { store: run.logStore as "local_file", logRef: run.logRef },
+        { offset: Math.max(0, run.logBytes - tailBytes), limitBytes: tailBytes },
+      );
+      // Parse the NDJSON lines from the tail, find the most recent ts value
+      const lines = result.content.split("\n").filter((line) => line.trim().length > 0);
+      let latestTs: Date | null = null;
+      for (const line of lines) {
+        try {
+          const parsed = JSON.parse(line);
+          const ts = readNonEmptyString(parsed.ts);
+          if (ts) {
+            const parsedDate = new Date(ts);
+            if (!Number.isNaN(parsedDate.getTime()) && (!latestTs || parsedDate > latestTs)) {
+              latestTs = parsedDate;
+            }
+          }
+        } catch {
+          // skip malformed lines
+        }
+      }
+      return latestTs;
+    } catch {
+      return null;
+    }
   }
 
   async function readRunLogTailForEvidence(run: typeof heartbeatRuns.$inferSelect) {
